@@ -379,6 +379,16 @@ namespace Recast.WindowsRecorder.Services
             return false;
         }
 
+        private static bool WaitForFullscreen(IWebDriver driver, int timeoutMs = 1500)
+        {
+            try
+            {
+                var wait = new WebDriverWait(new SystemClock(), driver, TimeSpan.FromMilliseconds(timeoutMs), TimeSpan.FromMilliseconds(150));
+                return wait.Until(d => ((IJavaScriptExecutor)d).ExecuteScript("return !!document.fullscreenElement") is bool b && b);
+            }
+            catch { return false; }
+        }
+
         private static bool PlayAndFullscreenVideoJs(IWebDriver driver, ILogger? log = null)
         {
             try
@@ -495,12 +505,9 @@ namespace Recast.WindowsRecorder.Services
                         })();
                     ");
                     var result = fsResult?.ToString() ?? "";
-                    log?.LogInformation("[VideoJS] Strategy 1 result: {Result}", result);
-                    if (result.StartsWith("success"))
-                    {
-                        fsOk = true;
-                        fsStrategy = "native_video_" + result;
-                    }
+                    fsOk = result.StartsWith("success") && WaitForFullscreen(driver);
+                    log?.LogInformation("[VideoJS] Strategy 1 result: {Result} fullscreen={Fullscreen}", result, fsOk);
+                    if (fsOk) fsStrategy = "native_video_" + result;
                 }
                 catch (Exception ex) { log?.LogWarning(ex, "[VideoJS] Strategy 1 failed with exception"); }
 
@@ -522,9 +529,9 @@ namespace Recast.WindowsRecorder.Services
                                 }
                             })();
                         ");
-                        fsOk = true;
-                        fsStrategy = "document_body";
-                        log?.LogInformation("[VideoJS] Strategy 2 executed (document body fullscreen)");
+                        fsOk = WaitForFullscreen(driver);
+                        if (fsOk) fsStrategy = "document_body";
+                        log?.LogInformation("[VideoJS] Strategy 2 executed (document body fullscreen) fullscreen={Fullscreen}", fsOk);
                     }
                     catch (Exception ex) { log?.LogWarning(ex, "[VideoJS] Strategy 2 failed with exception"); }
                 }
@@ -546,8 +553,9 @@ namespace Recast.WindowsRecorder.Services
                             log?.LogInformation("[VideoJS] Strategy 3: Found fullscreen button, clicking");
                             try { ((IJavaScriptExecutor)driver).ExecuteScript("arguments[0].scrollIntoView({block:'center',inline:'center'});", fsBtn); } catch { }
                             fsBtn.Click();
-                            fsOk = true;
-                            fsStrategy = "fullscreen_button";
+                            fsOk = WaitForFullscreen(driver);
+                            if (fsOk) fsStrategy = "fullscreen_button";
+                            log?.LogInformation("[VideoJS] Strategy 3 fullscreen={Fullscreen}", fsOk);
                         }
                         else
                         {
@@ -568,9 +576,9 @@ namespace Recast.WindowsRecorder.Services
                         container.Click();
                         Thread.Sleep(100);
                         container.SendKeys("f");
-                        fsOk = true;
-                        fsStrategy = "keyboard_f";
-                        log?.LogInformation("[VideoJS] Strategy 4 executed (keyboard 'f')");
+                        fsOk = WaitForFullscreen(driver);
+                        if (fsOk) fsStrategy = "keyboard_f";
+                        log?.LogInformation("[VideoJS] Strategy 4 executed (keyboard 'f') fullscreen={Fullscreen}", fsOk);
                     }
                     catch (Exception ex) { log?.LogWarning(ex, "[VideoJS] Strategy 4 failed with exception"); }
                 }
@@ -582,9 +590,9 @@ namespace Recast.WindowsRecorder.Services
                     {
                         log?.LogInformation("[VideoJS] Strategy 5: Trying double-click");
                         new Actions(driver).MoveToElement(container).DoubleClick().Perform();
-                        fsOk = true;
-                        fsStrategy = "double_click";
-                        log?.LogInformation("[VideoJS] Strategy 5 executed (double-click)");
+                        fsOk = WaitForFullscreen(driver);
+                        if (fsOk) fsStrategy = "double_click";
+                        log?.LogInformation("[VideoJS] Strategy 5 executed (double-click) fullscreen={Fullscreen}", fsOk);
                     }
                     catch (Exception ex) { log?.LogWarning(ex, "[VideoJS] Strategy 5 failed with exception"); }
                 }

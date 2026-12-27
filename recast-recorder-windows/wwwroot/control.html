@@ -69,6 +69,10 @@
       <div class="row" style="margin-top:12px;">
         <label for="controller">Controller:</label>
         <select id="controller"></select>
+        <select id="controllerMode" title="Automated plays, unmutes and fullscreens the video like a real job; Manual just opens the page">
+          <option value="automated" selected>Automated</option>
+          <option value="manual">Manual</option>
+        </select>
         <input type="text" id="controllerUrl" placeholder="https://www.google.com/" style="flex:1; min-width:180px; padding:8px 10px; border:1px solid #d1d5db; border-radius:8px;" />
       </div>
       <div class="row" style="margin-top:8px;">
@@ -587,6 +591,7 @@
     async function runController() {
       const controller = document.getElementById('controller').value;
       const url = document.getElementById('controllerUrl').value || 'https://www.google.com/';
+      const mode = document.getElementById('controllerMode').value;
       
       if (!controller) {
         document.getElementById('controllerStatus').textContent = 'No controller selected';
@@ -598,14 +603,14 @@
         const res = await fetch('/api/session/launch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ controller, url, mode: 'manual' })
+          body: JSON.stringify({ controller, url, mode })
         });
         const data = await res.json();
         if (res.ok) {
           const host = window.location.hostname;
           const port = data.port;
           const vncUrl = `vnc://${host}:${port}`;
-          document.getElementById('controllerStatus').innerHTML = `Controller '${controller}' running. VNC: <strong>${host}:${port}</strong> · <a href="${vncUrl}">${vncUrl}</a>`;
+          document.getElementById('controllerStatus').innerHTML = `Controller '${controller}' running (${mode}). VNC: <strong>${host}:${port}</strong> · <a href="${vncUrl}">${vncUrl}</a>`;
         } else {
           document.getElementById('controllerStatus').textContent = 'Error: ' + (data.message || 'Failed to run controller');
         }
