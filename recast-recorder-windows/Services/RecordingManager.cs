@@ -310,7 +310,10 @@ namespace Recast.WindowsRecorder.Services
             // Thread queue size from config
             var videoTqs = cfg?.VideoThreadQueueSize ?? 4096;
             var audioTqs = cfg?.AudioThreadQueueSize ?? 4096;
-            var tqs = $"-thread_queue_size {videoTqs}";
+            var inputTqsSupported = SupportsInputThreadQueueSize(ffmpeg);
+            if (!inputTqsSupported)
+                _log.LogInformation("FFmpeg does not accept -thread_queue_size on inputs (FFmpeg 9.1+); omitting it");
+            var tqs = inputTqsSupported ? $"-thread_queue_size {videoTqs} " : "";
 
             // ddagrab-specific options
             var ddagrabOutputIdx = cfg?.DdagrabOutputIdx ?? 0;
@@ -332,7 +335,7 @@ namespace Recast.WindowsRecorder.Services
             else
             {
                 // gdigrab - traditional GDI-based capture
-                videoInputArgs = $"{tqs} -rtbufsize 512M -f gdigrab -framerate {framerate} -draw_mouse 1 -i desktop";
+                videoInputArgs = $"{tqs}-rtbufsize 512M -f gdigrab -framerate {framerate} -draw_mouse 1 -i desktop";
                 _log.LogInformation("Using gdigrab capture method");
             }
 
@@ -346,8 +349,8 @@ namespace Recast.WindowsRecorder.Services
             if (_calibratedAudioOffsetSeconds.HasValue)
                 _log.LogInformation("Using calibrated audio input offset {Offset}s (config default {Default}s)",
                     audioInputOffset, cfg?.AudioInputOffsetSeconds ?? 0.1);
-            var audioTqsArg = $"-thread_queue_size {audioTqs}";
-            var dshowAudioArgs = $"-itsoffset {audioInputOffset.ToString("0.####", CultureInfo.InvariantCulture)} {audioTqsArg} -rtbufsize 256M -f dshow -audio_buffer_size 50 -use_wallclock_as_timestamps 1";
+            var audioTqsArg = inputTqsSupported ? $"-thread_queue_size {audioTqs} " : "";
+            var dshowAudioArgs = $"-itsoffset {audioInputOffset.ToString("0.####", CultureInfo.InvariantCulture)} {audioTqsArg}-rtbufsize 256M -f dshow -audio_buffer_size 50 -use_wallclock_as_timestamps 1";
 
             string tail;
             if (!string.IsNullOrWhiteSpace(audioDev) && (string.IsNullOrEmpty(audioApi) || audioApi == "dshow"))
@@ -1185,6 +1188,47 @@ namespace Recast.WindowsRecorder.Services
             catch { }
             finally { _finalizing = false; }
             return null;
+        }
+
+        private static readonly Dictionary<string, bool> _inputTqsSupportCache = new();
+
+        private bool SupportsInputThreadQueueSize(string ffmpeg)
+        {
+            var resolved = ResolveExecutablePath(ffmpeg) ?? ffmpeg;
+            var key = File.Exists(resolved) ? $"{resolved}|{File.GetLastWriteTimeUtc(resolved).Ticks}" : resolved;
+            lock (_inputTqsSupportCache)
+            {
+                if (_inputTqsSupportCache.TryGetValue(key, out var cached)) return cached;
+            }
+
+            var supported = true;
+            try
+            {
+                using var p = Process.Start(new ProcessStartInfo
+                {
+                    FileName = ffmpeg,
+                    Arguments = "-hide_banner -nostdin -loglevel error -thread_queue_size 8 -f lavfi -i anullsrc -t 0.05 -f null -",
+                    UseShellExecute = false,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                });
+                if (p != null)
+                {
+                    var stderrTask = p.StandardError.ReadToEndAsync();
+                    if (p.WaitForExit(5000) && stderrTask.Wait(1000))
+                        supported = !stderrTask.Result.Contains("cannot be applied to input", StringComparison.OrdinalIgnoreCase);
+                    else
+                        try { p.Kill(true); } catch { }
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.LogWarning(ex, "Failed to probe ffmpeg for input -thread_queue_size support; assuming supported");
+            }
+
+            lock (_inputTqsSupportCache) { _inputTqsSupportCache[key] = supported; }
+            _log.LogInformation("FFmpeg input -thread_queue_size supported: {Supported} ({Path})", supported, resolved);
+            return supported;
         }
 
         private static string? ResolveExecutablePath(string exe)

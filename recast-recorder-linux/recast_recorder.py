@@ -2192,6 +2192,33 @@ def _get_video_encoder_opts():
             '-bufsize', f'{VIDEO_BUFSIZE_K}k',
         ], None
 
+_input_tqs_support_cache = {}
+
+def _ffmpeg_supports_input_thread_queue_size():
+    path = shutil.which('ffmpeg') or 'ffmpeg'
+    try:
+        key = (path, os.path.getmtime(path))
+    except OSError:
+        key = (path, None)
+    if key in _input_tqs_support_cache:
+        return _input_tqs_support_cache[key]
+    supported = True
+    try:
+        result = subprocess.run(
+            ['ffmpeg', '-hide_banner', '-nostdin', '-loglevel', 'error', '-thread_queue_size', '8',
+             '-f', 'lavfi', '-i', 'anullsrc', '-t', '0.05', '-f', 'null', '-'],
+            capture_output=True, text=True, timeout=5,
+        )
+        supported = 'cannot be applied to input' not in (result.stderr or '').lower()
+    except Exception as e:
+        logger.warning(f"Failed to probe ffmpeg for input -thread_queue_size support; assuming supported: {e}")
+    _input_tqs_support_cache[key] = supported
+    logger.info(f"FFmpeg input -thread_queue_size supported: {supported} ({path})")
+    return supported
+
+def _input_tqs_args(size):
+    return ['-thread_queue_size', str(size)] if _ffmpeg_supports_input_thread_queue_size() else []
+
 def start_ffmpeg_recording(display):
     """Start FFmpeg HLS recording.
     Returns (success, error_message). If success is False, error_message explains why.
@@ -2222,7 +2249,7 @@ def start_ffmpeg_recording(display):
 
         # --- VIDEO INPUT ---
         '-f', 'x11grab',
-        '-thread_queue_size', str(VIDEO_THREAD_QUEUE_SIZE),
+        *_input_tqs_args(VIDEO_THREAD_QUEUE_SIZE),
         '-video_size', f'{SCREEN_WIDTH}x{SCREEN_HEIGHT}',
         '-framerate', str(capture_fps),
         '-i', display,
@@ -2233,7 +2260,7 @@ def start_ffmpeg_recording(display):
         # Pulse/pipewire audio source
         command += [
             '-f', 'pulse',
-            '-thread_queue_size', str(AUDIO_THREAD_QUEUE_SIZE),
+            *_input_tqs_args(AUDIO_THREAD_QUEUE_SIZE),
             '-i', audio_source,
         ]
         used_pulse_audio = True
@@ -2312,11 +2339,11 @@ def start_ffmpeg_recording(display):
                     default_cmd = [
                         'ffmpeg', '-y',
                         '-f', 'x11grab',
-                        '-thread_queue_size', str(VIDEO_THREAD_QUEUE_SIZE),
+                        *_input_tqs_args(VIDEO_THREAD_QUEUE_SIZE),
                         '-video_size', f'{SCREEN_WIDTH}x{SCREEN_HEIGHT}',
                         '-framerate', str(capture_fps),
                         '-i', display,
-                        '-f', 'pulse', '-thread_queue_size', str(AUDIO_THREAD_QUEUE_SIZE), '-i', 'default',
+                        '-f', 'pulse', *_input_tqs_args(AUDIO_THREAD_QUEUE_SIZE), '-i', 'default',
                         '-fps_mode', FPS_MODE,
                     ] + video_enc_opts + [
                         '-c:a', 'aac', '-ar', AUDIO_SAMPLE_RATE, '-b:a', f'{AUDIO_BITRATE_K}k', '-ac', AUDIO_CHANNELS, '-af', 'aresample=async=1:min_hard_comp=0.100000:first_pts=0',
@@ -2356,7 +2383,7 @@ def start_ffmpeg_recording(display):
                         # Build ffmpeg command to read raw PCM from FIFO
                         fifo_cmd = [
                             'ffmpeg', '-y',
-                            '-f', 'x11grab', '-thread_queue_size', str(VIDEO_THREAD_QUEUE_SIZE),
+                            '-f', 'x11grab', *_input_tqs_args(VIDEO_THREAD_QUEUE_SIZE),
                             '-video_size', f'{SCREEN_WIDTH}x{SCREEN_HEIGHT}',
                             '-framerate', str(FRAMERATE),
                             '-i', display,
@@ -2419,7 +2446,7 @@ def start_ffmpeg_recording(display):
                 fallback_cmd = [
                     'ffmpeg', '-y',
                     '-f', 'x11grab',
-                    '-thread_queue_size', str(VIDEO_THREAD_QUEUE_SIZE),
+                    *_input_tqs_args(VIDEO_THREAD_QUEUE_SIZE),
                     '-video_size', f'{SCREEN_WIDTH}x{SCREEN_HEIGHT}',
                     '-framerate', str(FRAMERATE),
                     '-i', display,
