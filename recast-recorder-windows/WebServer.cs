@@ -75,8 +75,12 @@ namespace Recast.WindowsRecorder
                 RequestPath = "/hls"
             });
 
-            // Serve finalized recordings at /recordings
-            var recRoot = Path.Combine(AppContext.BaseDirectory, "recordings");
+            // Serve finalized recordings at /recordings — resolve the same output
+            // directory FinalizeAsync writes to (absolute paths are used as-is)
+            var recCfg = rootServices.GetRequiredService<IOptionsMonitor<RecorderOptions>>()?.CurrentValue;
+            var recRoot = !string.IsNullOrWhiteSpace(recCfg?.OutputDirectory)
+                ? (Path.IsPathRooted(recCfg!.OutputDirectory!) ? recCfg!.OutputDirectory! : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, recCfg!.OutputDirectory!)))
+                : Path.Combine(AppContext.BaseDirectory, "recordings");
             Directory.CreateDirectory(recRoot);
             var recProvider = new FileExtensionContentTypeProvider();
             recProvider.Mappings[".mp4"] = "video/mp4";
