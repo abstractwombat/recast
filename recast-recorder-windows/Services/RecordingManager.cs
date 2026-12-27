@@ -393,15 +393,16 @@ namespace Recast.WindowsRecorder.Services
                     monitorCount, screenWidth, screenHeight);
 
                 // Check if ffmpeg executable exists and is accessible
-                if (File.Exists(ffmpeg))
+                var resolvedFfmpeg = ResolveExecutablePath(ffmpeg);
+                if (resolvedFfmpeg != null)
                 {
-                    var ffmpegInfo = new FileInfo(ffmpeg);
-                    _log.LogInformation("FFmpeg executable: exists, size: {Size} bytes, last modified: {Modified}",
-                        ffmpegInfo.Length, ffmpegInfo.LastWriteTime);
+                    var ffmpegInfo = new FileInfo(resolvedFfmpeg);
+                    _log.LogInformation("FFmpeg executable: {Path}, size: {Size} bytes, last modified: {Modified}",
+                        resolvedFfmpeg, ffmpegInfo.Length, ffmpegInfo.LastWriteTime);
                 }
                 else
                 {
-                    _log.LogWarning("FFmpeg executable not found at path: {Path}", ffmpeg);
+                    _log.LogWarning("FFmpeg executable '{Path}' not found in app directory, current directory, or PATH", ffmpeg);
                 }
 
                 // Check working directory
@@ -448,20 +449,21 @@ namespace Recast.WindowsRecorder.Services
                         _log.LogInformation("Audio device requested: {Device}", audioDevName);
 
                         // Re-enumerate to verify device is still available
-                        try
+                        var currentDevices = EnumerateDshowAudioDevices(ffmpeg, out var enumError);
+                        if (currentDevices == null)
                         {
-                            var currentDevices = EnumerateDshowAudioDevices(ffmpeg);
+                            _log.LogWarning("Could not verify audio device '{Device}': device enumeration failed ({Error})",
+                                audioDevName, enumError);
+                        }
+                        else
+                        {
                             var deviceAvailable = currentDevices.Any(d => d.Equals(audioDevName, StringComparison.OrdinalIgnoreCase));
                             _log.LogInformation("Audio device currently available: {Available}", deviceAvailable);
                             if (!deviceAvailable)
                             {
                                 _log.LogWarning("Audio device '{Device}' not found in current device list: {List}",
-                                    audioDevName, string.Join(", ", currentDevices));
+                                    audioDevName, currentDevices.Count > 0 ? string.Join(", ", currentDevices) : "(no audio devices reported)");
                             }
-                        }
-                        catch (Exception ex)
-                        {
-                            _log.LogWarning(ex, "Failed to re-enumerate audio devices for verification");
                         }
                     }
                 }
@@ -776,7 +778,7 @@ namespace Recast.WindowsRecorder.Services
                 // If process exited early, log additional diagnostic information
                 if (procExited)
                 {
-                    var runtime = DateTime.UtcNow - processStartTime;
+                    var runtime = DateTime.Now - processStartTime;
                     _log.LogError("FFmpeg process exited early after {Runtime:F2}s with exit code {ExitCode}. This indicates a critical failure during initialization.", runtime.TotalSeconds, procExitCode);
                     if (stderrSnapshot.Count == 0 && stdoutSnapshot.Count == 0)
                     {
@@ -1185,9 +1187,31 @@ namespace Recast.WindowsRecorder.Services
             return null;
         }
 
-        private static List<string> EnumerateDshowAudioDevices(string ffmpeg)
+        private static string? ResolveExecutablePath(string exe)
         {
-            var list = new List<string>();
+            if (Path.IsPathRooted(exe)) return File.Exists(exe) ? exe : null;
+            var names = Path.HasExtension(exe) ? new[] { exe } : new[] { exe, exe + ".exe" };
+            var dirs = new[] { AppContext.BaseDirectory, Environment.CurrentDirectory }
+                .Concat((Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries));
+            foreach (var dir in dirs)
+            {
+                foreach (var name in names)
+                {
+                    try
+                    {
+                        var full = Path.GetFullPath(Path.Combine(dir.Trim().Trim('"'), name));
+                        if (File.Exists(full)) return full;
+                    }
+                    catch { }
+                }
+            }
+            return null;
+        }
+
+        private static List<string>? EnumerateDshowAudioDevices(string ffmpeg, out string? error)
+        {
+            error = null;
+            string output;
             try
             {
                 using var p = Process.Start(new ProcessStartInfo
@@ -1196,36 +1220,55 @@ namespace Recast.WindowsRecorder.Services
                     Arguments = "-hide_banner -list_devices true -f dshow -i dummy",
                     UseShellExecute = false,
                     RedirectStandardError = true,
-                    RedirectStandardOutput = true,
                     CreateNoWindow = true,
                 });
-                if (p != null)
+                if (p == null)
                 {
-                    bool inAudio = false;
-                    string? line;
-                    while ((line = p.StandardError.ReadLine()) != null)
-                    {
-                        if (line.IndexOf("DirectShow audio", StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            inAudio = true; continue;
-                        }
-                        if (line.IndexOf("DirectShow video", StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            inAudio = false; continue;
-                        }
-                        if (!inAudio) continue;
-                        int a = line.IndexOf('"');
-                        int b = line.LastIndexOf('"');
-                        if (a >= 0 && b > a)
-                        {
-                            var name = line.Substring(a + 1, b - a - 1).Trim();
-                            if (!string.IsNullOrEmpty(name)) list.Add(name);
-                        }
-                    }
-                    try { p.WaitForExit(1500); } catch { }
+                    error = "ffmpeg process failed to start";
+                    return null;
                 }
+                var stderrTask = p.StandardError.ReadToEndAsync();
+                if (!p.WaitForExit(5000))
+                {
+                    try { p.Kill(true); } catch { }
+                    error = "ffmpeg device enumeration timed out after 5s";
+                    return null;
+                }
+                if (!stderrTask.Wait(1000))
+                {
+                    error = "timed out reading ffmpeg device enumeration output";
+                    return null;
+                }
+                output = stderrTask.Result;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                error = $"{ex.GetType().Name}: {ex.Message}";
+                return null;
+            }
+
+            if (string.IsNullOrWhiteSpace(output))
+            {
+                error = "ffmpeg produced no output";
+                return null;
+            }
+
+            var list = new List<string>();
+            bool inAudio = false;
+            foreach (var raw in output.Split('\n'))
+            {
+                var line = raw.TrimEnd('\r');
+                if (line.Contains("DirectShow audio", StringComparison.OrdinalIgnoreCase)) { inAudio = true; continue; }
+                if (line.Contains("DirectShow video", StringComparison.OrdinalIgnoreCase)) { inAudio = false; continue; }
+                if (line.Contains("Alternative name", StringComparison.OrdinalIgnoreCase)) continue;
+                int a = line.IndexOf('"');
+                int b = a >= 0 ? line.IndexOf('"', a + 1) : -1;
+                if (b <= a) continue;
+                var suffix = line.Substring(b + 1).Trim();
+                var isAudio = suffix.StartsWith("(") ? suffix.Contains("audio", StringComparison.OrdinalIgnoreCase) : inAudio;
+                var name = line.Substring(a + 1, b - a - 1).Trim();
+                if (isAudio && name.Length > 0) list.Add(name);
+            }
             return list;
         }
 
