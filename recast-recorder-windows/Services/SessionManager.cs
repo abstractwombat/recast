@@ -96,6 +96,10 @@ namespace Recast.WindowsRecorder.Services
                             {
                                 try { PlayAndFullscreenVideoJs(driver, _log); } catch { }
                             }
+                            else if (controller == "youtube")
+                            {
+                                PlayAndFullscreenYouTube(driver, _log);
+                            }
                             else
                             {
                                 driver.ExecuteScript("(function(){var v=document.querySelector('video'); if(v){v.muted=false; v.volume=1.0; v.play().catch(()=>{}); if(!document.fullscreenElement){try{if(v.requestFullscreen) v.requestFullscreen().catch(()=>{});}catch(e){} var btn=[...document.querySelectorAll('button')].find(b=>/full/i.test((b.textContent||''))||/full/i.test((b.getAttribute('aria-label')||''))); if(btn) try{btn.click();}catch(e){} } } })();");
@@ -107,7 +111,7 @@ namespace Recast.WindowsRecorder.Services
 
                     CancellationTokenSource? cts = null;
                     Task? watchdog = null;
-                    if (mode == "automated" && (controller == "videojs" || controller == "generic"))
+                    if (mode == "automated" && (controller == "videojs" || controller == "generic" || controller == "youtube"))
                     {
                         cts = new CancellationTokenSource();
                         var token = cts.Token;
@@ -138,7 +142,7 @@ namespace Recast.WindowsRecorder.Services
                                 try
                                 {
                                     // Only switch frames if we haven't found the video yet, or if we're getting no video
-                                    if (!inVideoFrame || consecutiveNoVideo >= 2)
+                                    if (controller != "youtube" && (!inVideoFrame || consecutiveNoVideo >= 2))
                                     {
                                         try 
                                         { 
@@ -147,7 +151,9 @@ namespace Recast.WindowsRecorder.Services
                                         catch { inVideoFrame = false; }
                                     }
                                     
-                                    var ctObj = ((IJavaScriptExecutor)driver).ExecuteScript("var v=document.querySelector('video'); return v? v.currentTime: -1;");
+                                    var ctObj = ((IJavaScriptExecutor)driver).ExecuteScript(controller == "youtube"
+                                        ? YouTubeVideoJs + "return v? v.currentTime: -1;"
+                                        : "var v=document.querySelector('video'); return v? v.currentTime: -1;");
                                     double ct = -1;
                                     try { ct = Convert.ToDouble(ctObj, CultureInfo.InvariantCulture); } catch { ct = -1; }
                                     
@@ -166,7 +172,7 @@ namespace Recast.WindowsRecorder.Services
                                         {
                                             log.LogWarning("[Watchdog] STALL DETECTED: No video element for {Count} checks, stalledFor={Stalled:F1}s - triggering reload", 
                                                 consecutiveNoVideo, stalledDuration.TotalSeconds);
-                                            await PerformStallRecovery(driver, log, token);
+                                            await PerformStallRecovery(driver, controller, log, token);
                                             lastCt = -1; // Reset after reload so any valid time is accepted
                                             lastProgress = DateTime.UtcNow;
                                             consecutiveNoVideo = 0;
@@ -183,10 +189,19 @@ namespace Recast.WindowsRecorder.Services
                                             if (audioState is "unmuted" or "still_muted")
                                                 log.LogInformation("[Watchdog] Player was muted, unmute result: {State}", audioState);
                                         }
+
+                                        bool ended = false;
+                                        if (controller == "youtube")
+                                        {
+                                            var playState = EnsureYouTubePlaying(driver);
+                                            ended = playState == "ended";
+                                            if (playState is not ("ok" or "ended"))
+                                                log.LogInformation("[Watchdog] YouTube player corrected: {State}", playState);
+                                        }
                                         
                                         // Check if video is progressing
                                         // Accept progress if: first valid reading OR time increased OR time reset (e.g., after reload/seek)
-                                        bool isProgressing = lastCt < 0 || ct > lastCt + 0.1 || ct < lastCt - 1.0; // allow for seeks/reloads
+                                        bool isProgressing = lastCt < 0 || ct > lastCt + 0.1 || ct < lastCt - 1.0 || ended; // allow for seeks/reloads
                                         
                                         if (isProgressing)
                                         {
@@ -207,7 +222,7 @@ namespace Recast.WindowsRecorder.Services
                                             {
                                                 log.LogWarning("[Watchdog] STALL DETECTED: Video stuck at {Ct:F2}s for {Stalled:F1}s - triggering reload", 
                                                     ct, stalledDuration.TotalSeconds);
-                                                await PerformStallRecovery(driver, log, token);
+                                                await PerformStallRecovery(driver, controller, log, token);
                                                 lastCt = -1; // Reset after reload
                                                 lastProgress = DateTime.UtcNow;
                                             }
@@ -236,6 +251,10 @@ namespace Recast.WindowsRecorder.Services
                                                     if (controller == "videojs")
                                                     {
                                                         PlayAndFullscreenVideoJs(driver, log); 
+                                                    }
+                                                    else if (controller == "youtube")
+                                                    {
+                                                        PlayAndFullscreenYouTube(driver, log);
                                                     }
                                                     else
                                                     {
@@ -335,13 +354,13 @@ namespace Recast.WindowsRecorder.Services
             catch { }
         }
 
-        private static async Task PerformStallRecovery(IWebDriver driver, ILogger log, CancellationToken token)
+        private static async Task PerformStallRecovery(IWebDriver driver, string controller, ILogger log, CancellationToken token)
         {
             log.LogInformation("[Watchdog] Performing stall recovery: reloading page");
             try 
             { 
                 driver.SwitchTo().DefaultContent();
-                ((IJavaScriptExecutor)driver).ExecuteScript("location.reload();"); 
+                ((IJavaScriptExecutor)driver).ExecuteScript(controller == "youtube" ? YouTubeReloadJs : "location.reload();"); 
             } 
             catch (Exception ex) 
             { 
@@ -354,7 +373,8 @@ namespace Recast.WindowsRecorder.Services
             log.LogInformation("[Watchdog] Attempting to restore playback and fullscreen");
             try 
             { 
-                PlayAndFullscreenVideoJs(driver, log); 
+                if (controller == "youtube") PlayAndFullscreenYouTube(driver, log);
+                else PlayAndFullscreenVideoJs(driver, log); 
                 log.LogInformation("[Watchdog] Stall recovery completed");
             } 
             catch (Exception ex) 
@@ -394,6 +414,96 @@ namespace Recast.WindowsRecorder.Services
                 return wait.Until(d => ((IJavaScriptExecutor)d).ExecuteScript("return !!document.fullscreenElement") is bool b && b);
             }
             catch { return false; }
+        }
+
+        private const string YouTubeVideoJs = @"
+            var p = document.querySelector('#movie_player, #shorts-player');
+            var v = (p && p.querySelector('video')) || document.querySelector('video.html5-main-video');
+        ";
+
+        // Resume on-demand videos where they stalled; live streams just reload to the live edge
+        private const string YouTubeReloadJs = YouTubeVideoJs + @"
+            var t = 0;
+            try { if (!p.getVideoData().isLive) t = Math.floor(p.getCurrentTime()); } catch (e) {}
+            if (t > 0 && location.pathname === '/watch') {
+                var u = new URL(location.href);
+                u.searchParams.set('t', t + 's');
+                location.replace(u.href);
+            } else location.reload();
+        ";
+
+        // Returns "ok", "ended", "no_video", or the corrections that were applied
+        private static string EnsureYouTubePlaying(IWebDriver driver)
+        {
+            return ((IJavaScriptExecutor)driver).ExecuteScript(YouTubeVideoJs + @"
+                if (!v) return 'no_video';
+                var fixes = [];
+                if (v.muted || v.volume === 0) {
+                    try { p.unMute(); p.setVolume(100); } catch (e) {}
+                    v.muted = false;
+                    if (v.volume === 0) v.volume = 1;
+                    fixes.push('unmuted');
+                }
+                if (v.ended || (p && p.getPlayerState && p.getPlayerState() === 0)) return 'ended';
+                if (v.paused) {
+                    try { p.playVideo(); } catch (e) { v.play().catch(function() {}); }
+                    fixes.push('resumed');
+                }
+                return fixes.join('+') || 'ok';
+            ") as string ?? "no_video";
+        }
+
+        private static bool PlayAndFullscreenYouTube(IWebDriver driver, ILogger log)
+        {
+            try
+            {
+                var js = (IJavaScriptExecutor)driver;
+                try
+                {
+                    var wait = new WebDriverWait(new SystemClock(), driver, TimeSpan.FromSeconds(20), TimeSpan.FromMilliseconds(200));
+                    wait.Until(d => js.ExecuteScript(YouTubeVideoJs + "return !!(v && v.readyState > 0 && p && p.getPlayerState);") is true);
+                }
+                catch (WebDriverTimeoutException) { log.LogWarning("[YouTube] Player not ready after 20s, continuing anyway"); }
+
+                try { js.ExecuteScript(YouTubeVideoJs + "if (p && p.setVolume) p.setVolume(100);"); } catch { }
+                log.LogInformation("[YouTube] Playback state: {State}", EnsureYouTubePlaying(driver));
+
+                // Both methods toggle fullscreen, so confirm it is still off before each attempt
+                for (int attempt = 1; attempt <= 4; attempt++)
+                {
+                    if (WaitForFullscreen(driver, attempt == 1 ? 200 : 2500))
+                    {
+                        log.LogInformation("[YouTube] Fullscreen confirmed after {Count} attempt(s)", attempt - 1);
+                        return true;
+                    }
+                    try
+                    {
+                        // Chrome refuses fullscreen ("not granted") until the tab has been activated
+                        (driver as ChromeDriver)?.ExecuteCdpCommand("Page.bringToFront", new Dictionary<string, object>());
+                        if (attempt % 2 == 1)
+                        {
+                            js.ExecuteScript(YouTubeVideoJs + "if (p) p.focus();");
+                            new Actions(driver).SendKeys("f").Perform();
+                        }
+                        else
+                        {
+                            var button = driver.FindElement(By.CssSelector("#movie_player .ytp-fullscreen-button"));
+                            new Actions(driver).MoveToElement(button).Click().Perform();
+                        }
+                    }
+                    catch (Exception ex) { log.LogWarning(ex, "[YouTube] Fullscreen attempt {Attempt} failed", attempt); }
+                }
+
+                var ok = WaitForFullscreen(driver, 2500);
+                if (ok) log.LogInformation("[YouTube] Fullscreen confirmed after 4 attempt(s)");
+                else log.LogWarning("[YouTube] Could not enter fullscreen");
+                return ok;
+            }
+            catch (Exception ex)
+            {
+                log.LogError(ex, "[YouTube] PlayAndFullscreenYouTube failed with exception");
+                return false;
+            }
         }
 
         // Returns "ok" (was already audible), "unmuted", "still_muted" or "no_video"
