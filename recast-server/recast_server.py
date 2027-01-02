@@ -357,6 +357,7 @@ def recorder_heartbeat():
                     error_message = NULL,
                     started_at = COALESCE(started_at, ?)
                 WHERE id = ?
+                  AND status NOT IN ('STOPPING','CONVERTING','COMPLETED','CANCELLED')
                 """,
                 (recorder_id, datetime.datetime.now(timezone.utc).isoformat(), current_job_id)
             )
@@ -461,12 +462,16 @@ def update_job_status():
     conn = get_db()
     cursor = conn.cursor()
     
-    # A completed job is terminal: stale in-flight updates (e.g. a recorder that
-    # re-adopted the job before the COMPLETED update landed) must not downgrade it.
+    # Completed and cancelled jobs are terminal: stale in-flight updates (e.g. a recorder
+    # that re-adopted the job before the COMPLETED update landed) must not downgrade them.
+    # Likewise, a recorder that is still starting up must not undo a stop request.
     cursor.execute("SELECT status FROM jobs WHERE id = ?", (job_id,))
     row = cursor.fetchone()
-    if row and row['status'] == 'COMPLETED' and status != 'COMPLETED':
-        logging.info(f"Ignoring stale status update '{status}' for completed job {job_id}")
+    current = row['status'] if row else None
+    ended = current in ('COMPLETED', 'CANCELLED') and status != current
+    stopping = current == 'STOPPING' and status in ('STARTING', 'RECORDING')
+    if ended or stopping:
+        logging.info(f"Ignoring stale status update '{status}' for {current} job {job_id}")
         return jsonify({'status': 'success', 'ignored': True})
     
     if status == 'FAILED' and should_retry:
@@ -799,6 +804,7 @@ def get_live_streams():
         ) OR (
             r.status = 'RECORDING'
             AND r.current_job_id = j.id
+            AND j.status NOT IN ('STOPPING', 'CONVERTING', 'COMPLETED', 'CANCELLED')
             AND datetime(r.last_heartbeat) > datetime('now', '-2 minutes')
         )
     """)
@@ -879,7 +885,7 @@ def get_job_status(job_id):
 
 @app.route('/api/cancel_job/<int:job_id>', methods=['POST'])
 def cancel_job(job_id: int):
-    """Cancel an active or pending job. Recorder will notice and stop early."""
+    """Cancel a pending job, or stop an active one and discard its recording."""
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute("SELECT * FROM jobs WHERE id = ?", (job_id,))
@@ -892,11 +898,13 @@ def cancel_job(job_id: int):
         """
         UPDATE jobs
         SET status = 'CANCELLED', completed_at = ?
-        WHERE id = ?
+        WHERE id = ? AND status IN ('PENDING','ASSIGNED','STARTING','RECORDING')
         """,
         (datetime.datetime.now(timezone.utc).isoformat(), job_id)
     )
     conn.commit()
+    if cursor.rowcount == 0:
+        return jsonify({'status': 'error', 'message': 'Job is already finishing or has ended'}), 409
 
     logging.info(f"Job {job_id} was cancelled via API")
     return jsonify({'status': 'success'})
@@ -915,11 +923,13 @@ def stop_job(job_id: int):
         """
         UPDATE jobs
         SET status = 'STOPPING', completed_at = ?
-        WHERE id = ?
+        WHERE id = ? AND status IN ('ASSIGNED','STARTING','RECORDING')
         """,
         (datetime.datetime.now(timezone.utc).isoformat(), job_id)
     )
     conn.commit()
+    if cursor.rowcount == 0:
+        return jsonify({'status': 'error', 'message': 'Job is not recording'}), 409
     logging.info(f"Job {job_id} set to STOPPING via API")
     return jsonify({'status': 'success'})
 

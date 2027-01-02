@@ -130,7 +130,7 @@
                             <td class="py-3 px-4">
                                 <span class="status-badge status-{{ job.status.lower() }}">{{ job.status }}</span>
                                 {% if job.status == 'PENDING' %}
-                                <button data-job-id="{{ job.id }}" onclick="cancelJob(this.dataset.jobId)" title="Cancel"
+                                <button data-job-id="{{ job.id }}" onclick="cancelJob(this.dataset.jobId)" title="Cancel scheduled recording"
                                         class="ml-2 inline-flex items-center justify-center w-6 h-6 rounded-full bg-red-100 text-red-700 hover:bg-red-200">
                                     ✖
                                 </button>
@@ -271,7 +271,10 @@ async function loadLiveStreams() {
                     <div class="flex gap-2">
                         ${link}
                         <button onclick="stopJob(${job.id})" class="inline-block bg-gray-700 text-white px-4 py-2 rounded hover:bg-gray-800 transition text-sm">
-                            ⏹ Stop
+                            ⏹ Finish &amp; Save
+                        </button>
+                        <button onclick="discardJob(${job.id})" class="inline-block bg-white border border-red-300 text-red-700 px-4 py-2 rounded hover:bg-red-100 transition text-sm">
+                            🗑 Discard
                         </button>
                     </div>
                 </div>`;
@@ -296,7 +299,8 @@ async function stopJob(jobId) {
             await loadLiveStreams();
             setTimeout(() => location.reload(), 500);
         } else {
-            alert('Failed to stop job');
+            const data = await res.json().catch(() => ({}));
+            alert(data.message || 'Failed to stop job');
         }
     } catch (e) {
         console.error('Stop failed', e);
@@ -344,13 +348,19 @@ async function renameJob(jobId, currentTitle) {
     }
 }
 
+async function discardJob(jobId) {
+    if (!confirm('Stop recording and discard it? Everything recorded so far will be permanently deleted.')) return;
+    await cancelJob(jobId);
+}
+
 async function cancelJob(jobId) {
     try {
         const res = await fetch(`/api/cancel_job/${jobId}`, { method: 'POST' });
         if (res.ok) {
             location.reload();
         } else {
-            alert('Failed to cancel job');
+            const data = await res.json().catch(() => ({}));
+            alert(data.message || 'Failed to cancel job');
         }
     } catch (e) {
         console.error('Cancel failed', e);
