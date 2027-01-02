@@ -5,6 +5,15 @@
 .DESCRIPTION
     Installs and configures the Recast Windows Recorder application.
     Run this script as Administrator on the target Windows 10/11 machine.
+
+    If the installed recorder is running, it is stopped while files are copied.
+
+    The script also offers a scheduled task named "RecastWindowsRecorder". The task
+    opens the recorder when you log on to Windows. It does not schedule recordings,
+    and it does not run until you log on, so after a reboot the recorder stays
+    offline until then. Without the task, you must open the recorder yourself.
+.PARAMETER SkipScheduledTask
+    Do not create or change the task that opens the recorder at logon.
 .NOTES
     Prerequisites that must be installed manually:
     - .NET 8.0 SDK or Runtime: https://dotnet.microsoft.com/download/dotnet/8.0
@@ -268,6 +277,46 @@ if (-not (Test-Path $publishPath)) {
     exit 1
 }
 
+# Stop the installed recorder so its files can be replaced
+$exePath = Join-Path $InstallPath "Recast.WindowsRecorder.exe"
+$running = @(Get-Process -Name "Recast.WindowsRecorder" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exePath })
+$wasRunning = $running.Count -gt 0
+if ($wasRunning) {
+    # An ffmpeg child process means a recording is being captured or finalized
+    $ffmpeg = @(Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe'" |
+        Where-Object { $running.Id -contains $_.ParentProcessId } |
+        ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue })
+    $busy = $ffmpeg.Count -gt 0
+    try {
+        if ((Invoke-RestMethod "http://localhost:5001/status" -TimeoutSec 5).status -eq "RECORDING") { $busy = $true }
+    } catch {}
+
+    if ($busy) {
+        Write-Host "  WARNING: The recorder is busy. Stopping it now will interrupt the current recording." -ForegroundColor Yellow
+        $stopNow = Read-Host "  Stop it anyway? (y/N)"
+        if ($stopNow -ne "y") {
+            Write-Host "Setup cancelled. The installed recorder was not changed." -ForegroundColor Yellow
+            exit 0
+        }
+    }
+
+    Write-Host "  Stopping the running recorder..."
+    foreach ($proc in $running) {
+        $closing = $proc.CloseMainWindow()
+        if (-not $closing -or -not $proc.WaitForExit(30000)) {
+            Write-Host "  Recorder did not close by itself, forcing it to stop..." -ForegroundColor Yellow
+            & taskkill.exe /PID $proc.Id /T /F | Out-Null
+            if (-not $proc.WaitForExit(10000)) {
+                Write-Host "ERROR: Could not stop the recorder. Close it and run setup again." -ForegroundColor Red
+                exit 1
+            }
+        }
+    }
+    # The recorder can exit without stopping ffmpeg
+    $ffmpeg | Where-Object { -not $_.HasExited } | Stop-Process -Force -ErrorAction SilentlyContinue
+    Write-Host "  Recorder stopped" -ForegroundColor Green
+}
+
 # Copy all files EXCEPT appsettings.json
 Copy-Item -Path "$publishPath\*" -Destination $InstallPath -Recurse -Force -Exclude "appsettings.json"
 Write-Host "  Copied application files to $InstallPath" -ForegroundColor Green
@@ -333,56 +382,83 @@ if (-not $SkipFirewall) {
     Write-Host "  Skipping firewall configuration (--SkipFirewall specified)" -ForegroundColor Yellow
 }
 
-# Step 7: Create Scheduled Task (optional)
+# Step 7: Start the recorder automatically at logon (optional)
 Write-Host ""
-Write-Host "Task Scheduler setup..." -ForegroundColor Cyan
- 
-if (-not $SkipScheduledTask) {
-    $taskName = "RecastWindowsRecorder"
-    $exePath = Join-Path $InstallPath "Recast.WindowsRecorder.exe"
-    $currentUser = "$env:USERDOMAIN\\$env:USERNAME"
- 
-    # Check if task already exists
-    $existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
- 
-    if ($existingTask) {
-        Write-Host "  Scheduled Task '$taskName' already exists." -ForegroundColor Yellow
-        $reinstall = Read-Host "  Reinstall Scheduled Task? (y/N)"
-        if ($reinstall -eq "y" -or $reinstall -eq "Y") {
-            Write-Host "  Removing existing Scheduled Task..."
-            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-        } else {
-            Write-Host "  Keeping existing Scheduled Task configuration." -ForegroundColor Green
-            $SkipScheduledTask = $true
-        }
-    }
- 
-    if (-not $SkipScheduledTask) {
-        try {
-            Write-Host "  Creating Scheduled Task (at logon)..."
+Write-Host "Automatic start at logon..." -ForegroundColor Cyan
 
+$taskName = "RecastWindowsRecorder"
+$currentUser = "$env:USERDOMAIN\$env:USERNAME"
+$existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+
+if (-not $SkipScheduledTask) {
+    Write-Host "  Setup can add a Windows scheduled task named '$taskName'."
+    Write-Host "  - What it does: opens the recorder when $currentUser logs on to Windows."
+    Write-Host "  - What it does not do: schedule recordings. Those come from the management server."
+    Write-Host "  - After a reboot, the recorder stays offline until $currentUser logs on."
+    Write-Host "  - Without it, you must open the recorder yourself after each logon."
+    Write-Host ""
+
+    if ($existingTask) {
+        # Priorities 4-6 are normal; the Task Scheduler default of 7 is below normal
+        $taskSettings = $existingTask.Settings
+        if ($taskSettings.Priority -gt 6 -or $taskSettings.DisallowStartIfOnBatteries -or $taskSettings.StopIfGoingOnBatteries) {
+            Write-Host "  The task is already installed, but with older settings: it can run the recorder at" -ForegroundColor Yellow
+            Write-Host "  below-normal priority or stop it on battery power. Updating is recommended." -ForegroundColor Yellow
+            $installTask = (Read-Host "  Update the task? (Y/n)") -ne "n"
+        } else {
+            Write-Host "  The task is already installed and up to date." -ForegroundColor Green
+            $installTask = (Read-Host "  Recreate it anyway? (y/N)") -eq "y"
+        }
+    } else {
+        $installTask = (Read-Host "  Open the recorder automatically at logon? (Y/n)") -ne "n"
+    }
+
+    if ($installTask) {
+        try {
             $action = New-ScheduledTaskAction -Execute $exePath -WorkingDirectory $InstallPath
             $logonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
-            $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited            
-            $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+            $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
+            $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
+                -Priority 5 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 
-            Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($logonTrigger) -Principal $principal -Settings $settings -Description "Recast Windows Recorder - Starts at logon" | Out-Null
+            # -Force replaces an existing task
+            $existingTask = Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $logonTrigger -Principal $principal -Settings $settings -Force `
+                -Description "Opens the Recast Windows Recorder when $currentUser logs on. Does not schedule recordings."
 
-            Write-Host "  Scheduled Task created successfully!" -ForegroundColor Green
-            Write-Host "  Trigger: At logon" -ForegroundColor Green
- 
-            $startNow = Read-Host "  Start recorder now? (Y/n)"
-            if ($startNow -ne "n" -and $startNow -ne "N") {
-                Start-ScheduledTask -TaskName $taskName
-                Write-Host "  Recorder started via Scheduled Task!" -ForegroundColor Green
-            }
+            Write-Host "  Task installed. The recorder will open when $currentUser logs on." -ForegroundColor Green
         } catch {
-            Write-Host "  WARNING: Could not create Scheduled Task: $_" -ForegroundColor Yellow
-            Write-Host "  You can run the application manually or add it to the Startup folder." -ForegroundColor Yellow
+            Write-Host "  WARNING: Could not install the task: $_" -ForegroundColor Yellow
+            Write-Host "  You can open the recorder manually or add a shortcut to your Startup folder." -ForegroundColor Yellow
         }
+    } elseif ($existingTask) {
+        Write-Host "  Keeping the existing task unchanged." -ForegroundColor Green
+    } else {
+        Write-Host "  Task not installed. Open the recorder yourself after each logon." -ForegroundColor Yellow
     }
 } else {
-    Write-Host "  Skipping Task Scheduler setup (--SkipScheduledTask specified)" -ForegroundColor Yellow
+    Write-Host "  Skipped (-SkipScheduledTask specified). No task was created or changed." -ForegroundColor Yellow
+}
+
+# Start through the task so the recorder does not inherit this script's Administrator rights
+if ($existingTask) {
+    $startNow = if ($wasRunning) { "y" } else { Read-Host "  Start the recorder now? (Y/n)" }
+    if ($startNow -ne "n") {
+        try {
+            Start-ScheduledTask -TaskName $taskName
+            $started = $false
+            for ($i = 0; $i -lt 10 -and -not $started; $i++) {
+                Start-Sleep -Seconds 1
+                $started = @(Get-Process -Name "Recast.WindowsRecorder" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exePath }).Count -gt 0
+            }
+            if (-not $started) { throw "the recorder process did not appear" }
+            Write-Host "  Recorder started" -ForegroundColor Green
+        } catch {
+            Write-Host "  WARNING: Could not start the recorder: $_" -ForegroundColor Yellow
+            Write-Host "  Open it from the 'Recast Recorder' desktop shortcut." -ForegroundColor Yellow
+        }
+    }
+} elseif ($wasRunning) {
+    Write-Host "  NOTE: Setup stopped the recorder. Open it again from the 'Recast Recorder' desktop shortcut." -ForegroundColor Yellow
 }
 
 # Step 8: Create desktop shortcut
@@ -437,18 +513,19 @@ Write-Host "  Recordings: $recordingsPath"
 Write-Host ""
 Write-Host "Next Steps:" -ForegroundColor Yellow
 Write-Host ""
-Write-Host "1. If running via Task Scheduler (recommended):"
-Write-Host "   - Check status: Get-ScheduledTask -TaskName RecastWindowsRecorder"
-Write-Host "   - Start now: Start-ScheduledTask -TaskName RecastWindowsRecorder"
+Write-Host "1. Starting the recorder:"
+if ($existingTask) {
+    Write-Host "   - It opens automatically at logon (scheduled task '$taskName')."
+    Write-Host "   - Turn that off: Disable-ScheduledTask -TaskName $taskName"
+} else {
+    Write-Host "   - It does not open automatically. Run setup again to add the logon task."
+}
+Write-Host "   - Open it yourself: use the 'Recast Recorder' desktop shortcut"
 Write-Host ""
-Write-Host "2. If running manually:"
-Write-Host "   - Double-click the desktop shortcut, or run:"
-Write-Host "   - $exePath"
-Write-Host ""
-Write-Host "3. Access the control UI:"
+Write-Host "2. Access the control UI:"
 Write-Host "   - http://localhost:5001/control"
 Write-Host ""
-Write-Host "4. Optional - Install additional components:"
+Write-Host "3. Optional - Install additional components:"
 Write-Host "   - FFmpeg: https://ffmpeg.org/download.html (add to PATH)"
 Write-Host "   - VB-Audio Virtual Cable: https://vb-audio.com/Cable/"
 Write-Host "   - TightVNC Server: https://www.tightvnc.com/download.php"
