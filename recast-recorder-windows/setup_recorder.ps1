@@ -42,6 +42,7 @@ $ConfigFile = Join-Path $InstallPath "appsettings.json"
 $DefaultRecorderId = ""
 $DefaultRecorderHostname = ""
 $DefaultManagerUrl = ""
+$DefaultVncPort = 5900
 
 if (Test-Path $ConfigFile) {
     Write-Host "Found existing config at $ConfigFile, loading defaults..." -ForegroundColor Green
@@ -50,6 +51,7 @@ if (Test-Path $ConfigFile) {
         $DefaultRecorderId = $existingConfig.Recorder.RecorderId
         $DefaultRecorderHostname = $existingConfig.Recorder.RecorderHostname
         $DefaultManagerUrl = $existingConfig.Recorder.ManagementServerUrl
+        if ($existingConfig.Recorder.VncPort) { $DefaultVncPort = $existingConfig.Recorder.VncPort }
     } catch {
         Write-Host "Warning: Could not parse existing config" -ForegroundColor Yellow
     }
@@ -90,10 +92,11 @@ if ([string]::IsNullOrWhiteSpace($RecorderId)) {
 }
 
 # VNC Port
-$VncPort = Read-Host "Enter VNC port [5900]"
+$VncPort = Read-Host "Enter VNC port [$DefaultVncPort]"
 if ([string]::IsNullOrWhiteSpace($VncPort)) {
-    $VncPort = "5900"
+    $VncPort = $DefaultVncPort
 }
+$VncPort = [int]$VncPort
 
 Write-Host ""
 Write-Host "Configuration Summary:" -ForegroundColor Green
@@ -272,44 +275,34 @@ Write-Host "  Copied application files to $InstallPath" -ForegroundColor Green
 # Handle the JSON Merge logic
 $sourceConfig = "$publishPath\appsettings.json"
 $destConfig   = "$InstallPath\appsettings.json"
-if (Test-Path $destConfig) {
-    Write-Host "Merging appsettings.json..." -ForegroundColor Cyan
+Write-Host "Merging appsettings.json..." -ForegroundColor Cyan
 
-    # Read both files (preserve structure and order)
-    # Note: removed -AsHashtable for compatibility with PowerShell 5.1
-    $sourceJson = Get-Content $sourceConfig -Raw | ConvertFrom-Json
-    $destJson   = Get-Content $destConfig -Raw | ConvertFrom-Json
+# Note: removed -AsHashtable for compatibility with PowerShell 5.1
+$sourceJson = Get-Content $sourceConfig -Raw | ConvertFrom-Json
+$destJson = if (Test-Path $destConfig) { Get-Content $destConfig -Raw | ConvertFrom-Json } else { $null }
 
-    # Create an Ordered Dictionary to hold the final result to preserve Source order
-    $mergedRecorder = [ordered]@{}
-
-    # We iterate through the SOURCE keys to ensure the new file follows the Source's order
-    # Using PSObject.Properties to iterate over PSCustomObject
-    foreach ($prop in $sourceJson.Recorder.PSObject.Properties) {
-        $key = $prop.Name
-        # Check if destination has this property
-        if ($destJson.Recorder.PSObject.Properties.Name -contains $key) {
-            # Priority: Existing Destination Value
-            $mergedRecorder[$key] = $destJson.Recorder.$key
-        }
-        else {
-            # Missing in Destination: Use Source Value
-            $mergedRecorder[$key] = $prop.Value
-            Write-Host "  Adding new setting: $key" -ForegroundColor Green
-        }
+# Priority (lowest to highest): source defaults, existing installed values, values entered above.
+# The ordered dictionary preserves the source's key order.
+$mergedRecorder = [ordered]@{}
+foreach ($prop in $sourceJson.Recorder.PSObject.Properties) {
+    $mergedRecorder[$prop.Name] = $prop.Value
+    if ($destJson -and $destJson.Recorder.PSObject.Properties.Name -notcontains $prop.Name) {
+        Write-Host "  Adding new setting: $($prop.Name)" -ForegroundColor Green
     }
-
-    # Reconstruct the root object
-    $finalObject = @{ Recorder = $mergedRecorder }
-
-    # Save the file (Depth 10 ensures nested objects aren't cut off)
-    $finalObject | ConvertTo-Json -Depth 10 | Set-Content $destConfig
 }
-else {
-    # Destination doesn't exist? Just copy the source file.
-    Write-Host "No existing config found. Copying fresh appsettings.json." -ForegroundColor Green
-    Copy-Item -Path $sourceConfig -Destination $destConfig
+if ($destJson) {
+    foreach ($prop in $destJson.Recorder.PSObject.Properties) {
+        $mergedRecorder[$prop.Name] = $prop.Value
+    }
 }
+$mergedRecorder["ManagementServerUrl"] = $ManagementServerUrl
+$mergedRecorder["RecorderId"] = $RecorderId
+$mergedRecorder["RecorderHostname"] = $RecorderHostname
+$mergedRecorder["VncPort"] = $VncPort
+
+# Save the file (Depth 10 ensures nested objects aren't cut off)
+@{ Recorder = $mergedRecorder } | ConvertTo-Json -Depth 10 | Set-Content $destConfig
+Write-Host "  Saved configuration to $destConfig" -ForegroundColor Green
 
 # Step 6: Configure firewall
 Write-Host ""
@@ -439,7 +432,7 @@ Write-Host "==========================================" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "Installation Summary:" -ForegroundColor Yellow
 Write-Host "  Install Path: $InstallPath"
-Write-Host "  Config File: $appSettingsPath"
+Write-Host "  Config File: $destConfig"
 Write-Host "  Recordings: $recordingsPath"
 Write-Host ""
 Write-Host "Next Steps:" -ForegroundColor Yellow
