@@ -176,6 +176,13 @@ namespace Recast.WindowsRecorder.Services
                                     {
                                         // Video element found
                                         consecutiveNoVideo = 0;
+
+                                        if (controller == "videojs")
+                                        {
+                                            var audioState = TryUnmuteVideoJs(driver, useButton: true);
+                                            if (audioState is "unmuted" or "still_muted")
+                                                log.LogInformation("[Watchdog] Player was muted, unmute result: {State}", audioState);
+                                        }
                                         
                                         // Check if video is progressing
                                         // Accept progress if: first valid reading OR time increased OR time reset (e.g., after reload/seek)
@@ -389,6 +396,56 @@ namespace Recast.WindowsRecorder.Services
             catch { return false; }
         }
 
+        // Returns "ok" (was already audible), "unmuted", "still_muted" or "no_video"
+        private static string TryUnmuteVideoJs(IWebDriver driver, bool useButton)
+        {
+            return ((IJavaScriptExecutor)driver).ExecuteScript(@"
+                var useButton = arguments[0];
+                var fs = document.fullscreenElement;
+                var video = (fs && (fs.matches('video') ? fs : fs.querySelector('.video-js video')))
+                    || document.querySelector('.video-js video') || document.querySelector('video');
+                if (!video) return 'no_video';
+                var isMuted = function() { return video.muted || video.volume === 0; };
+                if (!isMuted()) return 'ok';
+
+                var root = video.closest('.video-js');
+                var clickMute = function() {
+                    // The button is a toggle, so only click it while muted
+                    var btn = root && root.querySelector('.vjs-mute-control');
+                    if (btn && isMuted()) { try { btn.click(); } catch (e) {} }
+                };
+                if (useButton) clickMute();
+                try { if (root && root.player) { root.player.muted(false); root.player.volume(1); } } catch (e) {}
+                try { video.muted = false; video.volume = 1; } catch (e) {}
+                if (!useButton) clickMute();
+                return isMuted() ? 'still_muted' : 'unmuted';
+            ", useButton) as string ?? "no_video";
+        }
+
+        private static bool EnsureVideoJsUnmuted(IWebDriver driver, ILogger? log)
+        {
+            string state = "no_video";
+            try
+            {
+                // Sites can re-mute asynchronously, so require the player to stay audible between checks.
+                // If the API alone doesn't stick, go through the mute button so the site's own state updates.
+                for (int attempt = 0; attempt < 6; attempt++)
+                {
+                    state = TryUnmuteVideoJs(driver, useButton: attempt > 0);
+                    log?.LogDebug("[VideoJS] Unmute attempt {Attempt}: {State}", attempt + 1, state);
+                    if (state == "ok" && attempt > 0)
+                    {
+                        log?.LogInformation("[VideoJS] Confirmed player is unmuted");
+                        return true;
+                    }
+                    Thread.Sleep(500);
+                }
+            }
+            catch (Exception ex) { log?.LogWarning(ex, "[VideoJS] Unmute failed with exception"); }
+            log?.LogWarning("[VideoJS] Could not confirm player is unmuted (last state: {State})", state);
+            return false;
+        }
+
         private static bool PlayAndFullscreenVideoJs(IWebDriver driver, ILogger? log = null)
         {
             try
@@ -482,7 +539,7 @@ namespace Recast.WindowsRecorder.Services
                 {
                     log?.LogInformation("[VideoJS] Strategy 1: Trying native video.requestFullscreen()");
                     var fsResult = ((IJavaScriptExecutor)driver).ExecuteScript(@"
-                        (function() {
+                        return (function() {
                             var video = document.querySelector('video');
                             if (!video) return 'no_video';
                             
@@ -628,6 +685,7 @@ namespace Recast.WindowsRecorder.Services
                     ((IJavaScriptExecutor)driver).ExecuteScript("(function(){Array.from(document.querySelectorAll('video')).forEach(v=>{try{v.muted=false;v.volume=1.0;v.play().catch(()=>{});}catch(e){}})})()");
                 }
                 catch { }
+                EnsureVideoJsUnmuted(driver, log);
                 
                 log?.LogInformation("[VideoJS] PlayAndFullscreenVideoJs completed successfully");
                 return true;
