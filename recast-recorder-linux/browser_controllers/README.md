@@ -2,36 +2,56 @@
 
 This directory contains browser automation scripts for different video streaming sites. Each controller handles the specific requirements for playing videos at fullscreen on a particular site.
 
+These scripts are used by the [Linux recorder](../README.md). The [Windows recorder](../../recast-recorder-windows/README.md) has its own versions in `Services/SessionManager.cs`.
+
 ## Available Controllers
 
 ### videojs.py
 - **Site**: VideoJS based sites
 - **Features**:
-  - Waits for video player to load
-  - Handles loader overlay
-  - Clicks play button
-  - Enters fullscreen via double-click
-  - Waits for video to stabilize
+  - Stops leftover Chrome and ChromeDriver processes before starting
+  - Finds the player, including inside iframes
+  - Waits for the loader overlay, then clicks play
+  - Enters fullscreen using the player's button, with several fallbacks
+  - Unmutes the video
+  - Reloads the page if playback stalls, and restarts the browser if reloading does not help
+  - Refreshes the page periodically to limit memory use
 
 ### youtube.py
 - **Site**: YouTube
 - **Features**:
   - Handles age verification overlays
-  - Ensures video is playing
+  - Ensures video is playing and unmuted
+  - Tries to select 720p, then 480p or 360p, to reduce CPU use
   - Enters fullscreen using 'f' key
-  - Fallback to double-click if needed
+  - Falls back to double-click if the key press fails
 
 ### generic.py
 - **Site**: Any video site (fallback)
 - **Features**:
   - Simple play button detection
   - Center-screen click fallback
+  - Unmutes the video
   - Double-click for fullscreen
-  - Works with most video players
+
+## Environment Variables
+
+The recorder sets `DISPLAY` and the Chrome profile variables for scheduled jobs.
+
+| Variable | Used by | Meaning |
+| --- | --- | --- |
+| `DISPLAY` | All | X display to use (required) |
+| `CHROME_USER_DATA_DIR` | All | Chrome profile directory, which keeps logins |
+| `CHROME_PROFILE_DIR` | All | Profile name (default `Default`) |
+| `KEEP_OPEN_ON_ERROR` | All | Set to `1` to leave the browser open after an error |
+| `VIDEOJS_STALL_SECONDS` | `videojs` | Seconds without progress before a reload (default 30) |
+| `VIDEOJS_WATCHDOG_POLL` | `videojs` | Seconds between playback checks (default 5) |
+| `VIDEOJS_MAX_RELOADS` | `videojs` | Reloads before the browser is restarted (default 5) |
+| `VIDEOJS_PROACTIVE_REFRESH_MINUTES` | `videojs` | Minutes between preventive refreshes (default 45) |
 
 ## Creating a New Controller
 
-To add support for a new site, create a new Python file in this directory:
+To add support for a new site, create a new Python file in this directory. It must define `run_browser_session` and create the ready flag within 60 seconds, or the job fails. Use a valid Python module name, such as `mysite.py`.
 
 ```python
 """
@@ -48,8 +68,12 @@ from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-import pyautogui 
 from selenium.common.exceptions import TimeoutException
+
+# Disable MouseInfo before importing pyautogui (it requires tkinter)
+sys.modules['mouseinfo'] = type(sys)('mouseinfo')
+import pyautogui
+pyautogui.FAILSAFE = False
 
 logging.basicConfig(level=logging.INFO, format='(Browser-MySite) %(levelname)s: %(message)s')
 
@@ -82,6 +106,13 @@ def run_browser_session(target_url, screen_width, screen_height, ready_flag_path
     chrome_options.add_argument("--start-maximized")
     chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
     chrome_options.add_argument(f"--display={display_env}")
+    chrome_options.add_argument("--autoplay-policy=no-user-gesture-required")
+
+    # Keep logins between sessions
+    user_data_dir = os.environ.get('CHROME_USER_DATA_DIR')
+    if user_data_dir:
+        chrome_options.add_argument(f"--user-data-dir={user_data_dir}")
+        chrome_options.add_argument(f"--profile-directory={os.environ.get('CHROME_PROFILE_DIR', 'Default')}")
     
     driver = None
     try:
@@ -134,24 +165,17 @@ if __name__ == '__main__':
 
 ## Testing a Controller
 
-Test your controller standalone before using it in the recorder:
+Test your controller standalone before using it in the recorder. From `/opt/recast`, this starts a virtual display and VNC for you:
 
 ```bash
-# Set DISPLAY variable
-export DISPLAY=:99
-
-# Start Xvfb
-Xvfb :99 -screen 0 1920x1080x24 &
-
-# Test the controller
-python3 browser_controllers/mysite.py "https://example.com/video"
+sudo -u recast venv/bin/python3 test_browser_controller.py "https://example.com/video" mysite --vnc
 ```
 
 ## Registering a New Controller
 
-After creating a new controller, register it in the management server:
+The recorder finds new controllers automatically. To schedule jobs with one, register it in the server:
 
-1. Edit `management_server.py`
+1. Edit `recast-server/recast_server.py`
 2. Add your controller to the `get_browser_controllers()` function:
 
 ```python
@@ -173,6 +197,10 @@ def get_browser_controllers():
 ```python
 valid_controllers = ['videojs', 'youtube', 'generic', 'mysite']
 ```
+
+4. Update and restart the server and every Linux recorder.
+
+Any recorder can receive any job. The Windows recorder uses its generic script for controllers that it does not know, so add the new one to `SessionManager.cs` too if you use both.
 
 ## Tips for Site-Specific Controllers
 

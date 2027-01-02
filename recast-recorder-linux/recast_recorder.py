@@ -2948,7 +2948,6 @@ def execute_recording_job(job):
             update_job_status(job_id, 'CANCELLED')
             logger.info(f"Job {job_id} cancelled; skipping MP4 conversion")
             # Cleanup & exit early
-            display.stop()
             cleanup_recording()
             return
 
@@ -2976,7 +2975,6 @@ def execute_recording_job(job):
         logger.info(f"Job {job_id} completed successfully")
         
         # Cleanup
-        display.stop()
         cleanup_recording()
         
     except Exception as e:
@@ -2985,6 +2983,7 @@ def execute_recording_job(job):
         cleanup_recording()
     
     finally:
+        _cleanup_browser_session()
         current_job = None
 
 def generate_thumbnails_and_vtt(mp4_path: Path, interval_seconds: int = 10):
