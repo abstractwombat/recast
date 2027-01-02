@@ -424,10 +424,8 @@ namespace Recast.WindowsRecorder.Services
                 }
                 if (!launched)
                 {
-                    await UpdateJobStatusAsync(client, jobId, "FAILED", "launch failed", ct);
-                    _currentJobId = null;
-                    _state.CurrentJobId = null;
-                    _state.Status = "IDLE";
+                    stopReason = "FAILED";
+                    finalError = "launch failed";
                     return;
                 }
 
@@ -480,19 +478,16 @@ namespace Recast.WindowsRecorder.Services
                             return;
                         }
 
-                        await UpdateJobStatusAsync(client, jobId, "FAILED", msg, ct);
-                        try { await _rec.StopAsync(); } catch { }
-                        try { await _sessions.StopAllAsync(); } catch { }
-                        try { await _vnc.StopAsync(); } catch { }
-                        _currentJobId = null;
-                        _state.CurrentJobId = null;
-                        _state.Status = "IDLE";
+                        stopReason = "FAILED";
+                        finalError = msg;
                         return;
                     }
                 }
                 catch (Exception rx)
                 {
                     _log.LogError(rx, "[job {Job}] Recording start failed", jobId);
+                    stopReason = "FAILED";
+                    finalError = rx.Message;
                     try
                     {
                         var msg = _rec.LastStartErrorMessage;
@@ -514,15 +509,9 @@ namespace Recast.WindowsRecorder.Services
                             return;
                         }
                         
-                        await UpdateJobStatusAsync(client, jobId, "FAILED", msg, ct);
+                        finalError = msg;
                     }
                     catch { }
-                    try { await _rec.StopAsync(); } catch { }
-                    try { await _sessions.StopAllAsync(); } catch { }
-                    try { await _vnc.StopAsync(); } catch { }
-                    _currentJobId = null;
-                    _state.CurrentJobId = null;
-                    _state.Status = "IDLE";
                     return;
                 }
                 await UpdateJobStatusAsync(client, jobId, "RECORDING", null, ct);
@@ -591,6 +580,7 @@ namespace Recast.WindowsRecorder.Services
             catch (Exception ex)
             {
                 _log.LogError(ex, "[job {Job}] Job run failed", jobId);
+                finalError = ex.Message;
             }
             finally
             {
@@ -598,28 +588,43 @@ namespace Recast.WindowsRecorder.Services
                 // Stop browser and VNC before conversion, per requested sequence
                 try { await _sessions.StopAllAsync(); _log.LogInformation("[job {Job}] Sessions stopped", jobId); } catch (Exception ex) { _log.LogWarning(ex, "[job {Job}] Sessions stop error", jobId); }
                 try { await _vnc.StopAsync(); _log.LogInformation("[job {Job}] VNC stopped", jobId); } catch (Exception ex) { _log.LogWarning(ex, "[job {Job}] VNC stop error", jobId); }
-                try { await UpdateJobStatusAsync(client, jobId, "CONVERTING", null, outerCt); } catch { }
-                _state.Status = "CONVERTING";
-                _isConverting = true;
+                var discard = stopReason == "CANCELLED";
+                // A failed start has nothing to save unless it was resuming an earlier recording.
+                // The recorder can also still be attached to a previous job's footage.
+                var convert = !discard && _rec.CurrentJobId == jobId && (stopReason != "FAILED" || hasExistingStream);
+                if (convert)
+                {
+                    try { await UpdateJobStatusAsync(client, jobId, "CONVERTING", null, outerCt); } catch { }
+                    _state.Status = "CONVERTING";
+                    _isConverting = true;
+                }
                 var startTs = _rec.LiveStart; // capture before finalize clears it
                 string? mp4Path = null;
                 try
                 {
-                    // Use configured hard cap (default 45 min) + 2 min buffer for the outer timeout
-                    // This ensures we wait long enough for FinalizeAsync's internal timeouts to complete
-                    var finalizeTimeoutMinutes = (_cfg.FinalizeHardCapMinutes ?? 45) + 2;
-                    _log.LogInformation("[job {Job}] Starting finalization with timeout of {Timeout} minutes", jobId, finalizeTimeoutMinutes);
-                    var finalizeTask = _rec.FinalizeAsync(deleteHls: true);
-                    var finished = await Task.WhenAny(finalizeTask, Task.Delay(TimeSpan.FromMinutes(finalizeTimeoutMinutes), outerCt));
-                    if (finished == finalizeTask)
+                    if (discard)
                     {
-                        mp4Path = await finalizeTask;
+                        var discarded = await _rec.DiscardAsync();
+                        _log.LogInformation("[job {Job}] Job cancelled; recording discarded={Discarded}", jobId, discarded);
                     }
-                    else
+                    else if (convert)
                     {
-                        _log.LogWarning("[job {Job}] Finalize timeout after {Timeout} minutes, continuing cleanup", jobId, finalizeTimeoutMinutes);
+                        // Use configured hard cap (default 45 min) + 2 min buffer for the outer timeout
+                        // This ensures we wait long enough for FinalizeAsync's internal timeouts to complete
+                        var finalizeTimeoutMinutes = (_cfg.FinalizeHardCapMinutes ?? 45) + 2;
+                        _log.LogInformation("[job {Job}] Starting finalization with timeout of {Timeout} minutes", jobId, finalizeTimeoutMinutes);
+                        var finalizeTask = _rec.FinalizeAsync(deleteHls: true);
+                        var finished = await Task.WhenAny(finalizeTask, Task.Delay(TimeSpan.FromMinutes(finalizeTimeoutMinutes), outerCt));
+                        if (finished == finalizeTask)
+                        {
+                            mp4Path = await finalizeTask;
+                        }
+                        else
+                        {
+                            _log.LogWarning("[job {Job}] Finalize timeout after {Timeout} minutes, continuing cleanup", jobId, finalizeTimeoutMinutes);
+                        }
+                        _log.LogInformation("[job {Job}] Finalized MP4: {Mp4}", jobId, mp4Path ?? "<none>");
                     }
-                    _log.LogInformation("[job {Job}] Finalized MP4: {Mp4}", jobId, mp4Path ?? "<none>");
                 }
                 catch (Exception ex)
                 {
@@ -659,11 +664,9 @@ namespace Recast.WindowsRecorder.Services
                 {
                     _log.LogWarning(ex, "[job {Job}] upload_recording failed", jobId);
                 }
-                // Final status update: a produced MP4 means the job succeeded even
-                // if a resume pre-labeled it "no recoverable footage" (the HLS dir
-                // may already have been deleted by an earlier finalize).
-                var finalStatus = stopReason == "CANCELLED" ? "CANCELLED"
-                    : (mp4Path != null || stopReason != "FAILED") ? "COMPLETED" : "FAILED";
+                // Final status update: the job succeeded only if it produced an MP4.
+                var finalStatus = discard ? "CANCELLED" : mp4Path != null ? "COMPLETED" : "FAILED";
+                if (finalStatus == "FAILED") finalError ??= "recording could not be converted to MP4";
                 try { await UpdateJobStatusAsync(client, jobId, finalStatus, finalStatus == "COMPLETED" ? null : finalError, outerCt); } catch (Exception ex) { _log.LogWarning(ex, "[job {Job}] Final status update failed", jobId); }
                 // Clear job state only after the final status update was sent. Clearing
                 // earlier let the poll loop re-adopt the still-CONVERTING job and race a

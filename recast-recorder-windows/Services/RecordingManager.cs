@@ -882,6 +882,32 @@ namespace Recast.WindowsRecorder.Services
             return usable;
         }
 
+        // Delete the current job's HLS output without creating an MP4.
+        public async Task<bool> DiscardAsync()
+        {
+            var dir = CurrentDir;
+            CurrentDir = null;
+            CurrentJobId = null;
+            LiveStart = null;
+            SegmentCount = 0;
+            if (dir == null) return true;
+
+            for (var attempt = 1; attempt <= 5; attempt++)
+            {
+                try
+                {
+                    if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    _log.LogWarning(ex, "Failed to delete discarded recording {Dir} (attempt {Attempt}/5)", dir, attempt);
+                    await Task.Delay(1000);
+                }
+            }
+            return false;
+        }
+
         public async Task<string?> FinalizeAsync(bool deleteHls = true)
         {
             if (_finalizing) return null;
